@@ -501,10 +501,10 @@ export async function downloadTopResdexResumes(
     });
   }
 
-  const manager = await createSessionManager(config);
+    const manager = await createSessionManager(config);
   try {
     const context = await manager.ensureAuthenticated();
-    const page = await createPage(context);
+    let page = await createPage(context);
     const limit = Math.max(1, config.downloadLimit);
 
     const searchUrl = withActiveInDays(config.resdexSavedSearchUrl!);
@@ -528,7 +528,7 @@ export async function downloadTopResdexResumes(
     });
     await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => undefined);
 
-    await waitForResdexAccess(page, config);
+    page = await waitForResdexAccess(page, config);
 
     // ── Handle subuser conflict if present ──────────────────────────────────
     const subuser = await handleSubuserConflict(page);
@@ -1922,26 +1922,46 @@ function assertResdexAccessible(page: Page, config: AppConfig): void {
   }
 }
 
-async function waitForResdexAccess(page: Page, config: AppConfig): Promise<void> {
-  assertResdexAccessible(page, config);
-  if (!/recruit\/login|RPAuthenticate/i.test(page.url())) return;
+function isResdexAppUrl(url: string): boolean {
+  return /resdex\.naukri\.com/i.test(url) && !/recruit\/login|RPAuthenticate/i.test(url);
+}
 
+/**
+ * Naukri often finishes login by opening Resdex in a *new tab*. The original
+ * tab stays on /recruit/login — watch the whole context and switch.
+ */
+async function waitForResdexAccess(page: Page, config: AppConfig): Promise<Page> {
+  assertResdexAccessible(page, config);
+  if (isResdexAppUrl(page.url())) return page;
+
+  const context = page.context();
   logger.info('Waiting for Naukri login in Chrome — sign in to continue');
   console.log('\n=== Naukri login ===');
-  console.log('Sign in in the Chrome window. Downloads will continue automatically.\n');
+  console.log('Sign in in the Chrome window.');
+  console.log('If Naukri opens Resdex in a new tab, leave it open — the agent follows it.\n');
 
   const deadline = Date.now() + config.loginTimeoutMs;
   while (Date.now() < deadline) {
-    const url = page.url();
-    if (/resdex\.naukri\.com/i.test(url) && !/recruit\/login|RPAuthenticate/i.test(url)) {
-      logger.info('Naukri login detected — continuing Resdex download');
-      return;
+    const pages = context.pages().filter((p) => !p.isClosed());
+    // Newest tabs first — post-login Resdex usually opens last.
+    for (const candidate of [...pages].reverse()) {
+      const url = candidate.url();
+      if (!isResdexAppUrl(url)) continue;
+      logger.info('Naukri login detected — continuing Resdex download', { url });
+      await candidate.bringToFront().catch(() => undefined);
+      for (const extra of pages) {
+        if (extra === candidate || extra.isClosed()) continue;
+        if (!extra.url() || extra.url() === 'about:blank' || /recruit\/login/i.test(extra.url())) {
+          await extra.close().catch(() => undefined);
+        }
+      }
+      return candidate;
     }
     await delay(1000);
   }
 
   throw new Error(
-    `Naukri login timed out after ${config.loginTimeoutMs / 1000}s. Run: npm run login-naukri`,
+    `Naukri login timed out after ${config.loginTimeoutMs / 1000}s. Run Login Naukri in the Fetch Agent, then retry.`,
   );
 }
 

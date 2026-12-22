@@ -1,8 +1,8 @@
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import fs from 'fs-extra';
 import { chromium, devices, type Browser, type BrowserContext } from 'playwright';
 import type { AppConfig } from '../types/index.js';
-import { projectRoot } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 import { randomDelay } from '../utils/delay.js';
 import {
@@ -30,6 +30,50 @@ export function isMissingBrowserError(err: unknown): boolean {
   return /executable doesn.?t exist|please run the following command to download|channel .* is not installed/i.test(
     msg,
   );
+}
+
+/** Profile already held by Login Naukri / a previous fetch Chrome. */
+export function isProfileInUseError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /Opening in existing browser session|profile is already in use|SingletonLock/i.test(msg);
+}
+
+/**
+ * Kill Chrome/Chromium still holding this user-data-dir and clear singleton locks.
+ * Needed when Login Naukri left a window open and fetch cannot attach.
+ */
+export function releaseChromeUserDataDir(profileDir: string): void {
+  const marker = `user-data-dir=${profileDir}`;
+  try {
+    if (process.platform === 'win32') {
+      spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${profileDir.replace(/'/g, "''")}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+        ],
+        { stdio: 'ignore', windowsHide: true },
+      );
+    } else {
+      spawnSync('pkill', ['-f', marker], { stdio: 'ignore' });
+    }
+  } catch {
+    // ignore
+  }
+
+  spawnSync(process.platform === 'win32' ? 'timeout' : 'sleep', process.platform === 'win32' ? ['/t', '1', '/nobreak'] : ['1'], {
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+
+  for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    try {
+      fs.removeSync(path.join(profileDir, name));
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export function missingBrowserMessage(detail: string): string {
@@ -167,26 +211,49 @@ async function launchPersistentChrome(
     screen: { width: screenWidth, height: screenHeight },
   };
 
+  const launchOnce = async (
+    options: Parameters<typeof chromium.launchPersistentContext>[1],
+  ): Promise<BrowserContext> => chromium.launchPersistentContext(profileDir, options);
+
   let context: BrowserContext;
   try {
-    context = await chromium.launchPersistentContext(profileDir, contextOptions);
+    context = await launchOnce(contextOptions);
     logger.info('Using installed Google Chrome (persistent profile)');
   } catch (err) {
-    logger.warn('Chrome channel unavailable, using bundled Chromium', {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    try {
-      context = await chromium.launchPersistentContext(profileDir, {
-        ...contextOptions,
-        channel: undefined,
+    if (isProfileInUseError(err)) {
+      logger.warn('Naukri Chrome profile locked — closing leftover Chrome and retrying', {
+        profileDir,
       });
-    } catch (fallbackErr) {
-      if (isMissingBrowserError(err) && isMissingBrowserError(fallbackErr)) {
+      console.log(
+        '\n⚠ Closing leftover Naukri Chrome (usually from Login Naukri) so fetch can attach…\n',
+      );
+      releaseChromeUserDataDir(profileDir);
+      try {
+        context = await launchOnce(contextOptions);
+        logger.info('Using installed Google Chrome (persistent profile) after unlock');
+      } catch (retryErr) {
         throw new Error(
-          missingBrowserMessage(fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)),
+          'Naukri Chrome profile is still locked.\n' +
+            'Quit every Chrome window titled with Naukri / opened by the Fetch Agent,\n' +
+            `then retry. Profile: ${profileDir}\n` +
+            `(${retryErr instanceof Error ? retryErr.message : String(retryErr)})`,
         );
       }
-      throw fallbackErr;
+    } else if (isMissingBrowserError(err)) {
+      logger.warn('Chrome channel unavailable, using bundled Chromium', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      try {
+        context = await launchOnce({ ...contextOptions, channel: undefined });
+      } catch (fallbackErr) {
+        throw new Error(
+          missingBrowserMessage(
+            fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+          ),
+        );
+      }
+    } else {
+      throw err;
     }
   }
 
@@ -205,16 +272,12 @@ export async function launchBrowser(
     storageStatePath?: string;
   } = {},
 ): Promise<LaunchedBrowser> {
-  const headless = config.manualDownloadSave
-    ? false
-    : (options.headless ?? config.headless);
   const mobileEmulation = options.mobileEmulation ?? config.mobileEmulation;
   const proxyServer = options.proxyServer ?? config.proxyServer;
   const userAgent = pickUserAgent();
   const viewport = randomViewport();
 
-  logger.info('Launching Chromium', {
-    headless,
+  logger.info('Launching Chrome (persistent profile)', {
     mobileEmulation,
     proxy: !!proxyServer,
     manualDownloadSave: config.manualDownloadSave,
@@ -223,98 +286,36 @@ export async function launchBrowser(
     localSaveDir: config.localSaveDir,
   });
 
-  const harPath =
-    options.harPath ??
-    (config.enableHarExport || options.recordHar
-      ? path.join(projectRoot, 'sessions', `trace-${Date.now()}.har`)
-      : undefined);
-
   const launchArgs = [...getChromiumArgs(), '--disable-features=DownloadBubble,DownloadBubbleV2'];
 
-  if (config.manualResdexLogin) {
-    return launchPersistentChrome(config, launchArgs, proxyServer, userAgent, viewport, mobileEmulation);
-  }
-
-  const launchOpts = {
-    headless,
-    args: launchArgs,
-    proxy: proxyServer ? { server: proxyServer } : undefined,
-  };
-
-  // Packaged installers ship without Playwright's Chromium, so always keep a
-  // system-Chrome path available regardless of manualDownloadSave.
-  let browser: Browser;
-  try {
-    browser = await chromium.launch({ ...launchOpts, channel: 'chrome' });
-    logger.info('Using installed Google Chrome');
-  } catch (err) {
-    logger.warn('Chrome channel unavailable, trying bundled Chromium', {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    try {
-      browser = await chromium.launch(launchOpts);
-    } catch (fallbackErr) {
-      if (isMissingBrowserError(err) && isMissingBrowserError(fallbackErr)) {
-        throw new Error(
-          missingBrowserMessage(fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)),
-        );
-      }
-      throw fallbackErr;
-    }
-  }
-
-  const screenWidth = viewport.width + Math.floor(Math.random() * 4) * 10;
-  const screenHeight = viewport.height + Math.floor(Math.random() * 4) * 10;
-
-  const downloadsPath = config.localSaveDir || path.join(config.sessionDir, 'downloads');
-  await fs.ensureDir(downloadsPath);
-
-  const contextOptions = {
+  // Always use installed Google Chrome + persistent profile for Naukri.
+  // Ephemeral Chromium windows trigger “Naukri Launcher” and --no-sandbox banners.
+  return launchPersistentChrome(
+    config,
+    launchArgs,
+    proxyServer,
     userAgent,
-    viewport: mobileEmulation ? devices['iPhone 13'].viewport : viewport,
-    locale: 'en-IN',
-    timezoneId: 'Asia/Kolkata',
-    ignoreHTTPSErrors: true,
-    acceptDownloads: true as const,
-    downloadsPath,
-    storageState: options.storageStatePath,
-    recordHar: harPath ? { path: harPath, content: 'embed' as const } : undefined,
-    isMobile: mobileEmulation,
-    hasTouch: mobileEmulation,
-    colorScheme: 'light' as const,
-    screen: { width: screenWidth, height: screenHeight },
-  };
-
-  if (mobileEmulation) {
-    Object.assign(contextOptions, devices['iPhone 13']);
-    contextOptions.userAgent = devices['iPhone 13'].userAgent;
-  }
-
-  const context = await browser.newContext(contextOptions);
-  await applyContextHardening(context, config);
-
-  const close = async (): Promise<void> => {
-    try {
-      await context.close();
-    } finally {
-      await browser.close();
-      if (harPath) {
-        logger.info('HAR export saved', { harPath });
-      }
-    }
-  };
-
-  return { browser, context, userAgent, close };
+    viewport,
+    mobileEmulation,
+  );
 }
 
 export async function createPage(
   context: BrowserContext,
 ): Promise<import('playwright').Page> {
-  const existing = context.pages().find((p) => /naukri\.com/i.test(p.url()));
-  const page = existing ?? context.pages()[0] ?? (await context.newPage());
-  // One automation tab only — never leave blank/extra tabs open during a fetch.
+  const pages = context.pages().filter((p) => !p.isClosed());
+  // Prefer an existing Resdex/Naukri tab (newest first) so we stay in one window.
+  const naukriTabs = pages.filter((p) => /naukri\.com/i.test(p.url()));
+  const page =
+    [...naukriTabs].reverse()[0] ??
+    pages[0] ??
+    (await context.newPage());
+
+  // One automation tab only — close blanks / stray login tabs in this window.
   for (const extra of context.pages()) {
-    if (extra !== page) {
+    if (extra === page || extra.isClosed()) continue;
+    const url = extra.url();
+    if (!url || url === 'about:blank' || /recruit\/login/i.test(url)) {
       await extra.close().catch(() => undefined);
     }
   }
